@@ -56,7 +56,9 @@ export type PayconiqStatusCode =
   | "SUCCEEDED"
   | "FAILED"
   | "CANCELLED"
-  | "EXPIRED";
+  | "EXPIRED"
+  | "PENDING_MERCHANT_ACKNOWLEDGEMENT"
+  | "VOIDED";
 export type PayconiqDebtor = {
   name?: string;
   iban?: string;
@@ -66,6 +68,7 @@ export type PayconiqCreditor = {
   merchantId: string;
   name: string;
   iban: string;
+  identifyCallbackUrl?: string;
   callbackUrl?: string;
 };
 export type PayconiqLinks = {
@@ -79,6 +82,12 @@ export type PayconiqLinks = {
     href?: string;
   };
   cancel?: {
+    href?: string;
+  };
+  refund?: {
+    href?: string;
+  };
+  checkout?: {
     href?: string;
   };
 };
@@ -104,14 +113,19 @@ export type PayconiqResponseError = {
 export type PayconiqCallbackBody = {
   paymentId: string;
   amount: number;
-  transferAmount: number;
-  tippingAmount: number;
-  totalAmount: number;
+  /** @deprecated removed from the API */
+  transferAmount?: number;
+  /** @deprecated removed from the API */
+  tippingAmount?: number;
+  /** @deprecated removed from the API */
+  totalAmount?: number;
   currency?: "EUR";
   description?: string;
   reference?: string;
   createdAt: string;
-  expiresAt: string;
+  expireAt?: string;
+  /** @deprecated callbacks use expireAt, only the response when creating a payment uses expiresAt */
+  expiresAt?: string;
   succeededAt?: string;
   status: PayconiqStatusCode;
   debtor?: PayconiqDebtor;
@@ -142,17 +156,39 @@ export type PayconiqPOSResponseBody = {
 export type PayconiqPOSCallbackBody = {
   paymentId: string;
   amount: number;
-  transferAmount: number;
-  tippingAmount: number;
-  totalAmount: number;
+  /** @deprecated removed from the API */
+  transferAmount?: number;
+  /** @deprecated removed from the API */
+  tippingAmount?: number;
+  /** @deprecated removed from the API */
+  totalAmount?: number;
   currency?: "EUR";
   description?: string;
   reference?: string;
   createdAt: string;
-  expiresAt: string;
-  succeededAt: string;
+  expireAt?: string;
+  /** @deprecated callbacks use expireAt, only the response when creating a payment uses expiresAt */
+  expiresAt?: string;
+  succeededAt?: string;
   status: PayconiqStatusCode;
   debtor: PayconiqDebtor;
+};
+
+export type PayconiqPaymentDetails = {
+  paymentId: string;
+  status: PayconiqStatusCode;
+  createdAt: string;
+  expireAt: string;
+  succeededAt?: string;
+  amount: number;
+  currency: "EUR";
+  description?: string;
+  message?: string;
+  reference?: string;
+  bulkId?: string;
+  creditor: PayconiqCreditor;
+  debtor?: PayconiqDebtor;
+  _links?: PayconiqLinks;
 };
 
 export type PayconiqCallbackVerificationErrorCategories = "INCORRECT" | "INVALID" | "FAILED" | "UNSUPPORTED";
@@ -232,13 +268,23 @@ function isPayconiqJOSEHeader(header: unknown): header is PayconiqJOSEHeader {
   );
 }
 
+async function makeResponseError(res: Response, action: string) {
+  // errors from the gateway (e.g. an invalid API key) have a different body than PayconiqResponseError, or none at all
+  const json = (await res.json().catch(() => null)) as
+    | (Partial<PayconiqResponseError> & { error?: string; requestId?: string })
+    | null;
+  const reason = json?.message ?? json?.error ?? "unknown error";
+  const trace = json?.traceId ?? json?.requestId ?? "no trace id";
+  return new Error(`Error ${res.status} ${action} payment: ${reason} (${trace})`);
+}
+
 export default class PayconiqProduct {
   ppid: string;
   readonly callbackURL: string | null | undefined;
   defQRCodeOpts: PayconiqQRCodeOptions;
   readonly environment: PayconiqEnvironment;
   readonly verifier: PayconiqVerify | PayconiqVerifyEXT;
-  // #apiKey: string;
+  #apiKey: string;
   constructor(
     ppid: string,
     apiKey: string,
@@ -254,10 +300,25 @@ export default class PayconiqProduct {
         ? new PayconiqVerify({ product: this, callbackURL })
         : new PayconiqVerifyEXT({ product: this, callbackURL });
     assert(typeof apiKey === "string" && apiKey.length === 36, "Invalid API key");
-    // this.#apiKey = apiKey;
+    this.#apiKey = apiKey;
   }
-  async fetchJWKS({ JWKS, force = false }: { JWKS?: PayconiqJWKS; force?: boolean } = { force: false }) {
-    return (this.environment === "PROD" ? PayconiqVerify : PayconiqVerifyEXT).fetchJWKS({ JWKS, force });
+  async getPayment(paymentId: string) {
+    assert(typeof paymentId === "string" && paymentId.length === 24, "Invalid paymentId");
+    const res = await fetch(
+      `${
+        this.environment === "PROD"
+          ? "https://merchant.api.bancontact.net/v3/payments/"
+          : "https://merchant.api.preprod.bancontact.net/v3/payments/"
+      }${encodeURIComponent(paymentId)}`,
+      { headers: { Authorization: `Bearer ${this.#apiKey}` } },
+    );
+    if (res.status === 200) return (await res.json()) as PayconiqPaymentDetails;
+    throw await makeResponseError(res, "getting");
+  }
+  async fetchJWKS(
+    { JWKS, force = false, lastFetch }: { JWKS?: PayconiqJWKS; force?: boolean; lastFetch?: number } = { force: false },
+  ) {
+    return (this.environment === "PROD" ? PayconiqVerify : PayconiqVerifyEXT).fetchJWKS({ JWKS, force, lastFetch });
   }
   verify(
     signature: string,
@@ -367,8 +428,7 @@ export class PayconiqPredefined extends PayconiqProduct {
       const json = (await paymentResponse.json()) as PayconiqPOSResponseBody;
       return json;
     } else {
-      const json = (await paymentResponse.json()) as PayconiqResponseError;
-      throw new Error(`Error creating payment: ${json.message} (${json.traceId})`);
+      throw await makeResponseError(paymentResponse, "creating");
     }
   }
   async cancelPayment(bodyOrCancelLink: PayconiqPOSResponseBody | string) {
@@ -382,10 +442,7 @@ export class PayconiqPredefined extends PayconiqProduct {
         },
       });
       if (res.status === 204) return true;
-      else {
-        const json = (await res.json()) as PayconiqResponseError;
-        throw new Error(`Error ${res.status} deleting payment: ${json.message} (${json.traceId})`);
-      }
+      throw await makeResponseError(res, "deleting");
     } else throw new Error(`No cancel link found`);
   }
 }
@@ -459,6 +516,8 @@ export const PayconiqProducts: { [T in PayconiqProductType]: PayconiqProductType
 
 const PAYCONIQSIGNATUREREGEX = /^([a-zA-Z0-9+_\-]+)\.\.([a-zA-Z0-9+_\-]+)$/;
 const PAYCONIQJWKLIFETIMEMS = 12 * 3600 * 1000;
+// Callbacks are retried for up to 24 hours with identical headers, thus with the original iat. One hour is added as margin.
+const PAYCONIQCALLBACKMAXAGEMS = 25 * 3600 * 1000;
 export class PayconiqVerify {
   callbackURL: string | null | undefined;
   product: PayconiqProduct | null | undefined;
@@ -470,7 +529,17 @@ export class PayconiqVerify {
   static #JWKS: PayconiqJWKSbyKid;
   static #lastJWKSFetch: number = 0;
   static async fetchJWKS(
-    { JWKS, force = false, lastUpdate: lastFetch }: { JWKS?: PayconiqJWKS; force?: boolean; lastUpdate?: number } = {
+    {
+      JWKS,
+      force = false,
+      lastUpdate,
+      lastFetch = lastUpdate,
+    }: {
+      JWKS?: PayconiqJWKS;
+      force?: boolean;
+      lastFetch?: number;
+      /** @deprecated use lastFetch */ lastUpdate?: number;
+    } = {
       force: false,
     },
   ) {
@@ -478,17 +547,19 @@ export class PayconiqVerify {
       JWKS === undefined &&
       (force || this.#JWKS === undefined || this.#lastJWKSFetch + PAYCONIQJWKLIFETIMEMS < Date.now())
     ) {
-      this.#lastJWKSFetch = lastFetch ?? Date.now();
       const jwksResponse = await fetch(this.#JWKPath);
       JWKS = ((await jwksResponse.json()) as { keys: PayconiqJWK[] }).keys.filter(
         (key) =>
           key.use === "sig" &&
           ((key.kty === "RSA" && key.alg === "RS256") || (key.kty === "EC" && key.alg === "ES256")) &&
-          key.kid &&
-          typeof key.x5c?.[0] === "string",
+          key.kid,
       );
     }
-    this.#JWKS = Object.fromEntries((JWKS ?? []).map((jwk) => [jwk.kid, jwk]));
+    // JWKS is only set when keys were passed in or just fetched, otherwise the cache is still valid
+    if (JWKS !== undefined) {
+      this.#JWKS = Object.fromEntries(JWKS.map((jwk) => [jwk.kid, jwk]));
+      this.#lastJWKSFetch = lastFetch ?? Date.now();
+    }
     return this.#JWKS;
   }
   static async #getJWK(kid: string) {
@@ -499,8 +570,12 @@ export class PayconiqVerify {
   async verifyCallback(
     signature: string,
     body: string,
-    { maxAgeMs = 5000, now, callbackURL }: { maxAgeMs?: number; now?: number; callbackURL?: string | null } = {
-      maxAgeMs: 5000,
+    {
+      maxAgeMs = PAYCONIQCALLBACKMAXAGEMS,
+      now,
+      callbackURL,
+    }: { maxAgeMs?: number; now?: number; callbackURL?: string | null } = {
+      maxAgeMs: PAYCONIQCALLBACKMAXAGEMS,
     },
   ) {
     const match = signature.match(PAYCONIQSIGNATUREREGEX);
@@ -511,10 +586,11 @@ export class PayconiqVerify {
     if (!isPayconiqJOSEHeader(header)) throw new PCBVError("Invalid header");
     if (header.typ.toUpperCase() !== "JOSE+JSON") throw new PCBVError("Unsupported type");
     if (header.alg.toUpperCase() !== "ES256") throw new PCBVError("Unsupported algorithm");
-    if (header["https://payconiq.com/iss"] !== "Payconiq") throw new PCBVError("Invalid issuer");
+    if (header["https://payconiq.com/iss"].toUpperCase() !== "PAYCONIQ") throw new PCBVError("Invalid issuer");
     if (this.product && header["https://payconiq.com/sub"] !== this.product.ppid)
       throw new PCBVError("Invalid subject");
-    callbackURL = callbackURL ?? this.callbackURL;
+    // null explicitly skips the path check, so only fall back when undefined
+    if (callbackURL === undefined) callbackURL = this.callbackURL;
     if (callbackURL === undefined) throw new PCBVError("Missing callbackURL");
     if (callbackURL && header["https://payconiq.com/path"] !== callbackURL) throw new PCBVError("Invalid path");
     now = now ?? Date.now();
@@ -551,17 +627,19 @@ export class PayconiqVerifyEXT {
       JWKS === undefined &&
       (force || this.#JWKS === undefined || this.#lastJWKSFetch + PAYCONIQJWKLIFETIMEMS < Date.now())
     ) {
-      this.#lastJWKSFetch = lastFetch ?? Date.now();
       const jwksResponse = await fetch(this.#JWKPath);
       JWKS = ((await jwksResponse.json()) as { keys: PayconiqJWK[] }).keys.filter(
         (key) =>
           key.use === "sig" &&
           ((key.kty === "RSA" && key.alg === "RS256") || (key.kty === "EC" && key.alg === "ES256")) &&
-          key.kid &&
-          typeof key.x5c?.[0] === "string",
+          key.kid,
       );
     }
-    this.#JWKS = Object.fromEntries((JWKS ?? []).map((jwk) => [jwk.kid, jwk]));
+    // JWKS is only set when keys were passed in or just fetched, otherwise the cache is still valid
+    if (JWKS !== undefined) {
+      this.#JWKS = Object.fromEntries(JWKS.map((jwk) => [jwk.kid, jwk]));
+      this.#lastJWKSFetch = lastFetch ?? Date.now();
+    }
     return this.#JWKS;
   }
   static async #getJWK(kid: string) {
@@ -572,8 +650,12 @@ export class PayconiqVerifyEXT {
   async verifyCallback(
     signature: string,
     body: string,
-    { maxAgeMs = 5000, now, callbackURL }: { maxAgeMs?: number; now?: number; callbackURL?: string | null } = {
-      maxAgeMs: 5000,
+    {
+      maxAgeMs = PAYCONIQCALLBACKMAXAGEMS,
+      now,
+      callbackURL,
+    }: { maxAgeMs?: number; now?: number; callbackURL?: string | null } = {
+      maxAgeMs: PAYCONIQCALLBACKMAXAGEMS,
     },
   ) {
     // console.log("[PQ]", "signature", signature);
@@ -588,18 +670,18 @@ export class PayconiqVerifyEXT {
     if (!isPayconiqJOSEHeader(header)) throw new PCBVError("Invalid header");
     if (header.typ.toUpperCase() !== "JOSE+JSON") throw new PCBVError("Unsupported type");
     if (header.alg.toUpperCase() !== "ES256") throw new PCBVError("Unsupported algorithm");
-    if (header["https://payconiq.com/iss"] !== "Payconiq") throw new PCBVError("Invalid issuer");
+    if (header["https://payconiq.com/iss"].toUpperCase() !== "PAYCONIQ") throw new PCBVError("Invalid issuer");
     if (this.product && header["https://payconiq.com/sub"] !== this.product.ppid)
       throw new PCBVError("Invalid subject");
-    callbackURL = callbackURL ?? this.callbackURL;
+    // null explicitly skips the path check, so only fall back when undefined
+    if (callbackURL === undefined) callbackURL = this.callbackURL;
     // console.log("[PQ]", "callbackURL", callbackURL);
     if (callbackURL === undefined) throw new PCBVError("Missing callbackURL");
     if (callbackURL && header["https://payconiq.com/path"] !== callbackURL) throw new PCBVError("Invalid path");
     now = now ?? Date.now();
     const iat = Date.parse(header["https://payconiq.com/iat"]);
     if (now - iat > maxAgeMs || iat - now > 100) {
-      // console.warn("[PQ]", "Invalid issued at");
-      // throw new PCBVError("Invalid issued at");
+      throw new PCBVError("Invalid issued at");
     }
     // no way to do a jti check
     const jwk = await PayconiqVerifyEXT.#getJWK(header.kid.replace("rs", "es"));

@@ -2,9 +2,9 @@
 
 ## **Node.js implementation for interacting with the Payconiq V3 API**
 
-> _Disclaimer: this is not an official package from Bancontact Payconiq Company or any affiliated entities or subsidiaries. This is my own implementation following the [API Docs](https://developer.payconiq.com). In no way do I make any guarantees that this code is valid, safe, or well-written. That being said, I wrote this code for my own use, and if you want to use it in your project(s), you're free to do so in accordance to the license._
+> _Disclaimer: this is not an official package from Bancontact Payconiq Company or any affiliated entities or subsidiaries. This is my own implementation following the [API Docs](https://docs.bancontactpro.com). In no way do I make any guarantees that this code is valid, safe, or well-written. That being said, I wrote this code for my own use, and if you want to use it in your project(s), you're free to do so in accordance to the license._
 
-Payconiq is a Belgian digital payment provider with different products. This package aims to have a simpler way of using the [Payconiq API V3](https://developer.payconiq.com/online-payments-dock/#payment-api-version-3-v3-).
+Payconiq, now Bancontact Pro, is a Belgian digital payment provider with different products. This package aims to have a simpler way of using the [Payconiq API V3](https://docs.bancontactpro.com/apis/merchant-payment.openapi).
 
 ### Preamble
 
@@ -30,7 +30,7 @@ npm install payconiq
 import { PayconiqInvoice } from "payconiq"
 // Every payconiq product has its own class
 // Here, the invoice product is used
-const payconiqInvoicing = PayconiqInvoice("lessSecretPaymentId", "verySecretAPIKey");
+const payconiqInvoicing = new PayconiqInvoice("lessSecretPaymentId", "verySecretAPIKey");
 
 // deeplink
 const invoiceURL = payconiqInvoicing.makePayment({
@@ -42,8 +42,13 @@ const invoiceURL = payconiqInvoicing.makePayment({
 const invoiceQRURL1 = payconiqInvoicing.makeQRcode({amount: 1234, …})
 const invoiceQRURL2 = payconiqInvoicing.makeQRcode(invoiceURL, {format: "SVG"})
 
-// verify callback
-const isLegit = payconiqInvoicing.verify(signatureFromRequest, bodyFromRequest, {callbackURL: 'https://…'})
+// verify callback, with the body as the raw unparsed string
+// throws when the callback can't be verified
+try {
+  await payconiqInvoicing.verify(signatureFromRequest, bodyFromRequest, {callbackURL: 'https://…'})
+} catch (error) {
+  // do not trust this callback
+}
 ```
 
 # Reference
@@ -81,13 +86,19 @@ Every product has the same basic set of methods. However, their exact use may di
 > - `size` .:. _`"S"`, `"M"`, `"L"`, `"XL"`_
 > - `color` .:. _`"magenta"` or `"black"`_
 
-**`verify(signature, body[, verifyOpts])`** .:. returns a boolean and is used to verify an incoming request from Payconiq servers to your callbackURL. Eventhough this method is shared among all product classs, the verification checks for `ppid` and thus should be used on the corresponding instance. The `verifyOpts` parameter is an object with following optional keys:
+**`verify(signature, body[, verifyOpts])`** .:. is used to verify an incoming request from Payconiq servers to your callbackURL. It is asynchronous: the promise resolves to `true` when the callback is valid and rejects with an error when it is not, it never resolves to `false`. The `body` must be the raw request body as a string, since parsing and re-stringifying it can break the signature. Eventhough this method is shared among all product classs, the verification checks for `ppid` and thus should be used on the corresponding instance. The `verifyOpts` parameter is an object with following optional keys:
 
 - `callbackURL` _(string | null)_ .:. your callbackURL used to check the critical header `path` of requests. Use `null` to explicitly skip checking this critical header. If not given, the one given to the constructor is used. However, skipping the use in both constructor and method will result in a runtime error unless one of the two is explicitly set to `null` to skip the check altogether.
 - `now` _(number)_ .:. the timestamp to be used to compare against for the critical header `iat`, in milliseconds since epoch
-- `maxAgeMs` _(number)_ .:. the maximum allowable time difference with the critical header `iat` when `iat` is earlier than `now`. A hard limit of 100ms is set when `now` is earlier than `iat`.
+- `maxAgeMs` _(number)_ .:. the maximum allowable time difference with the critical header `iat` when `iat` is earlier than `now`, default is 25 hours. Payconiq retries unanswered callbacks for up to 24 hours with the original `iat`, so a lower value can reject genuine retries. The same callback can thus arrive (and be verified) more than once, so make sure your handler ignores repeats. A hard limit of 100ms is set when `now` is earlier than `iat`.
+
+**`getPayment(paymentId)`** .:. asynchronously gets the current [details of a payment](https://docs.bancontactpro.com/apis/merchant-payment.openapi/merchant-endpoints/merchant-get-payment) in object form, among which its `status`. The `paymentId` is the one identifying a single payment (24 characters), as found in a callback or in the response from `makePayment` of `PayconiqPredefined`, so not the `ppid`. It throws an error when unsuccessful. Use this as a fallback for when a callback doesn't arrive or can't be verified.
 
 **`fetchJWKS({force, JWKS, lastFetch})`** .:. (re)fetches the JWKS from Payconiq servers. Force (re)fetching by setting `force` to `true`. If you fetched the JWKS seperately, you can pass it in as `JWKS` and set its fetch time with `lastFetch`.
+
+### Callback Retries
+
+Payconiq [retries a callback](https://docs.bancontactpro.com/guides/general/callback052025) for up to 24 hours when it gets no response within 15 seconds, or a `429`, `500`, `503`, `504` or `509` status code. It stops when it gets a `200`. A retry is identical to the original request, including its signature. So respond with a `200` once you have processed a callback (or already had), and with e.g. a `500` when something went wrong on your side and you want it to be sent again.
 
 ### JWKS Handling
 
@@ -129,7 +140,7 @@ A `posId` consists of 1 to 36 characters, where the characters can be numbers or
 
 **`makeQRcode(posId, qrCodeOpts)`** .:. Returns the URL-string of the QR-code for the given `posId`.
 
-**`makePayment(posId, amount, extra)`** .:. Given a posId, an amount and other extra info, it will asynchronously create a payment for that posId, returning the [response body](https://developer.payconiq.com/online-payments-dock/#create-payment60) in object form. `extra` is an object with optional properties (`callbackUrl`, `currency`, `description`, `reference`, `bulkId`, `shopId`, `shopName`) as described in [the payconiq docs](https://developer.payconiq.com/online-payments-dock/#create-payment60).
+**`makePayment(posId, amount, extra)`** .:. Given a posId, an amount and other extra info, it will asynchronously create a payment for that posId, returning the [response body](https://docs.bancontactpro.com/apis/merchant-payment.openapi/merchant-endpoints/create_static_qr_payment) in object form. `extra` is an object with optional properties (`callbackUrl`, `currency`, `description`, `reference`, `bulkId`, `shopId`, `shopName`) as described in [the payconiq docs](https://docs.bancontactpro.com/apis/merchant-payment.openapi/merchant-endpoints/create_static_qr_payment).
 
 **`cancelPayment(bodyOrCancelLink)`** _experimental_.:. Given the response from `makePayment` or the cancel link itself, it will cancel the payment and return true, or error when unsuccessful. This method is untested and behaviour will change.
 
@@ -139,7 +150,7 @@ A `posId` consists of 1 to 36 characters, where the characters can be numbers or
 
 A receipt is uniquely defined by three things: the `amount`, the `description` and the `reference`. Trying to make a second distinct receipt with those three things the same, will refer to the same receipt for Payconiq. The `amount` cannot exceed 999999 (euro)cents. The `description` and `reference` are (optional) strings with a length of maximum 35 characters. The `description` will be displayed to the customer, the `reference` can be used for your own internal reference. Eventhough the `reference` won't be made visible in the user's UI, it cannot contain sensitive data since it will be included in the URL. An object containing `amount` and the optional `description` and `reference` is herein refered to as `receiptInfo`.
 
-Eventhough no methods using the API key are implemented, it is still needed in the constructor. This is for future use and to make sure your product is really activated (no API key, no product).
+The API key is only used by `getPayment`, but it is always needed in the constructor.
 
 #### Methods
 
@@ -153,9 +164,11 @@ Eventhough no methods using the API key are implemented, it is still needed in t
 
 #### General info
 
+> Bancontact [no longer offers this product directly](https://docs.bancontactpro.com/guides/invoice/invoice052025v4), only through its partners.
+
 An invoice is uniquely defined by three things: the `amount`, the `description` and the `reference`. Trying to make a second distinct invoice with those three things the same will refer to the same invoice for Payconiq. The `amount` cannot exceed 999999 (euro)cents. The `description` and `reference` are (optional) strings with a length of maximum 35 characters. The `description` will be displayed to the customer, the `reference` can be used for your own internal reference. Eventhough the `reference` won't be made visible in the user's UI, it cannot contain sensitive data since it will be included in the URL. An object containing `amount` and the optional `description` and `reference` is herein refered to as `invoiceInfo`.
 
-Eventhough no methods using the API key are implemented, it is still needed in the constructor. This is for future use and to make sure your product is really activated (no API key, no product). I guess if you really only need `makePayment` and `makeQRcode` methods in a front-end, you could supply it with a bogus API key.
+The API key is only used by `getPayment`, but it is always needed in the constructor. I guess if you really only need `makePayment` and `makeQRcode` methods in a front-end, you could supply it with a bogus API key.
 
 #### Methods
 
@@ -172,10 +185,10 @@ For your convenience an object mapping the product names (`"instore"`, `"predefi
 Every product gets a `verifier` that is either of the class `PayconiqVerify` or `PayconiqVerifyEXT` depending on the environment.
 When the `verify` gets invalid parameters, it will throw an `PayconiqCallbackVerificationError`.
 
-A few request and response body types are exported, their names should be self-explanatory: `PayconiqResponseError`, `PayconiqCallbackBody`, `PayconiqPOSRequestBody`, `PayconiqPOSResponseBody`, `PayconiqPOSCallbackBody`, and `PayconiqJOSEHeader` with subtypes `PayconiqDebtor`, `PayconiqCreditor`, `PayconiqLinks`.
+A few request and response body types are exported, their names should be self-explanatory: `PayconiqResponseError`, `PayconiqCallbackBody`, `PayconiqPOSRequestBody`, `PayconiqPOSResponseBody`, `PayconiqPOSCallbackBody`, `PayconiqPaymentDetails`, and `PayconiqJOSEHeader` with subtypes `PayconiqDebtor`, `PayconiqCreditor`, `PayconiqLinks`.
 
-Most parameter types are exported as well: `PayconiqEnvironment`, `PayconiqQRCodeFormat`, `PayconiqQRCodeSize`, `PayconiqQRCodeColor`, `PayconiqQRCodeOptions`, `PayconiqReceiptOrInvoiceInfo`, `PayconiqJWK`, `PayconiqJWKS`, `PayconiqJWKSbyKid`, `PayconiqStatusCodes`, and `PayconiqProductType`.
+Most parameter types are exported as well: `PayconiqEnvironment`, `PayconiqQRCodeFormat`, `PayconiqQRCodeSize`, `PayconiqQRCodeColor`, `PayconiqQRCodeOptions`, `PayconiqReceiptOrInvoiceInfo`, `PayconiqJWK`, `PayconiqJWKS`, `PayconiqJWKSbyKid`, `PayconiqStatusCode`, and `PayconiqProductType`.
 
 ## Missing Features
 
-This package does not include any features for partner integration or the following products: Terminal & Display, Custom Online, App2App, Top-up. This package cannot do payout reconciliation or help with refund services. The supported products are only partly so, in that they miss features for getting payments, getting a payment list or refunding.
+This package does not include any features for partner integration or the following products: Terminal & Display, Custom Online, App2App, Top-up. This package cannot do payout reconciliation or help with refund services. The supported products are only partly so, in that they miss features for getting a payment list or refunding.

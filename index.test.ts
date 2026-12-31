@@ -1,4 +1,12 @@
-import PayconiqProduct, { PayconiqInstore, PayconiqInvoice, PayconiqPredefined, PayconiqReceipt } from "./index.js";
+import { generateKeyPairSync, sign } from "node:crypto";
+import PayconiqProduct, {
+  PayconiqInstore,
+  PayconiqInvoice,
+  PayconiqPredefined,
+  PayconiqReceipt,
+  type PayconiqEnvironment,
+  type PayconiqJWK,
+} from "./index.js";
 
 test("fail on incorrect paymentId", () => {
   expect(() => new PayconiqProduct("tooShortPaymentId", apiKey)).toThrow("Invalid Payment id");
@@ -416,4 +424,206 @@ test("fail on invalid receipt amount [EXT]", () => {
   expect(() =>
     pqReceiptExt.makePayment({ amount: "foobar", description: "this is a description", reference: "referenceXYZ" }),
   ).toThrow("Invalid amount");
+});
+
+describe.each<PayconiqEnvironment>(["PROD", "EXT"])("callback verification [%s]", (environment) => {
+  const HOUR = 3600 * 1000;
+  const callbackURL = "https://example.com/callback";
+  const body = JSON.stringify({ paymentId: "abc", amount: 100 });
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const makeJWK = (kid: string) =>
+    ({ ...publicKey.export({ format: "jwk" }), use: "sig", alg: "ES256", kid }) as unknown as PayconiqJWK;
+  const originalFetch = globalThis.fetch;
+  let servedKeys: PayconiqJWK[];
+  let fetchCount: number;
+
+  const makeSignature = ({
+    kid = "es-1",
+    path = callbackURL,
+    iat = Date.now(),
+    sub = paymentId,
+    iss = "Payconiq",
+  } = {}) => {
+    const header = {
+      typ: "jose+json",
+      alg: "ES256",
+      kid,
+      crit: ["sub", "iss", "iat", "jti", "path"].map((name) => `https://payconiq.com/${name}`),
+      "https://payconiq.com/sub": sub,
+      "https://payconiq.com/iss": iss,
+      "https://payconiq.com/iat": new Date(iat).toISOString(),
+      "https://payconiq.com/jti": "jti",
+      "https://payconiq.com/path": path,
+    };
+    const protectedHeader = Buffer.from(JSON.stringify(header)).toString("base64url");
+    const signature = sign("sha256", Buffer.from(`${protectedHeader}.${Buffer.from(body).toString("base64url")}`), {
+      key: privateKey,
+      dsaEncoding: "ieee-p1363",
+    });
+    return `${protectedHeader}..${signature.toString("base64url")}`;
+  };
+  const makeProduct = (url?: string | null) =>
+    new PayconiqInvoice(paymentId, apiKey, { environment, callbackURL: url });
+
+  beforeEach(async () => {
+    servedKeys = [makeJWK("es-1")];
+    globalThis.fetch = (async () => {
+      fetchCount++;
+      return new Response(JSON.stringify({ keys: servedKeys }));
+    }) as typeof fetch;
+    // the cache is shared between instances, so start every test with an expired one
+    await makeProduct().fetchJWKS({ JWKS: [], lastFetch: 0 });
+    fetchCount = 0;
+  });
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("accept a valid callback and fetch the JWKS only once", async () => {
+    const product = makeProduct(callbackURL);
+    for (let i = 0; i < 3; i++) await expect(product.verify(makeSignature(), body)).resolves.toBe(true);
+    expect(fetchCount).toBe(1);
+  });
+  test("use a preloaded JWKS without fetching", async () => {
+    const product = makeProduct(callbackURL);
+    await product.fetchJWKS({ JWKS: [makeJWK("es-1")] });
+    await expect(product.verify(makeSignature(), body)).resolves.toBe(true);
+    expect(fetchCount).toBe(0);
+  });
+  test("refetch when the JWKS is too old, forced or misses the key", async () => {
+    const product = makeProduct(callbackURL);
+    await product.fetchJWKS({ JWKS: [makeJWK("es-1")], lastFetch: Date.now() - 13 * HOUR });
+    await product.verify(makeSignature(), body);
+    expect(fetchCount).toBe(1);
+    await product.fetchJWKS({ force: true });
+    expect(fetchCount).toBe(2);
+    servedKeys = [makeJWK("es-2")];
+    await expect(product.verify(makeSignature({ kid: "es-2" }), body)).resolves.toBe(true);
+    expect(fetchCount).toBe(3);
+    await expect(product.verify(makeSignature({ kid: "es-3" }), body)).rejects.toThrow("Missing kid");
+  });
+  test("keep retrying after a failed JWKS fetch", async () => {
+    const product = makeProduct(callbackURL);
+    const workingFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("offline");
+    }) as typeof fetch;
+    await expect(product.fetchJWKS()).rejects.toThrow("offline");
+    globalThis.fetch = workingFetch;
+    await product.fetchJWKS();
+    expect(fetchCount).toBe(1);
+  });
+  test("check the callbackURL unless null is given", async () => {
+    const signature = makeSignature({ path: "https://example.com/other" });
+    await expect(makeProduct(callbackURL).verify(signature, body)).rejects.toThrow("Invalid path");
+    await expect(makeProduct().verify(signature, body)).rejects.toThrow("Missing callbackURL");
+    await expect(makeProduct(null).verify(signature, body, { callbackURL })).rejects.toThrow("Invalid path");
+    await expect(makeProduct(null).verify(signature, body)).resolves.toBe(true);
+    await expect(makeProduct().verify(signature, body, { callbackURL: null })).resolves.toBe(true);
+    await expect(makeProduct(callbackURL).verify(signature, body, { callbackURL: null })).resolves.toBe(true);
+  });
+  test("check the issuer case-insensitively", async () => {
+    const product = makeProduct(callbackURL);
+    await expect(product.verify(makeSignature({ iss: "payconiq" }), body)).resolves.toBe(true);
+    await expect(product.verify(makeSignature({ iss: "other" }), body)).rejects.toThrow("Invalid issuer");
+  });
+  test("reject a tampered body or wrong subject", async () => {
+    const product = makeProduct(callbackURL);
+    await expect(product.verify(makeSignature(), body.replace("100", "999"))).rejects.toThrow("Failed verfication");
+    await expect(product.verify(makeSignature({ sub: "other" }), body)).rejects.toThrow("Invalid subject");
+  });
+  test("accept retried callbacks for 24 hours, but not older or future ones", async () => {
+    const product = makeProduct(callbackURL);
+    const now = Date.now();
+    const verifyAt = (iat: number, maxAgeMs?: number) =>
+      product.verify(makeSignature({ iat }), body, { now, maxAgeMs });
+    await expect(verifyAt(now - 24 * HOUR)).resolves.toBe(true);
+    await expect(verifyAt(now - 26 * HOUR)).rejects.toThrow("Invalid issued at");
+    await expect(verifyAt(now + 1000)).rejects.toThrow("Invalid issued at");
+    await expect(verifyAt(now - HOUR, 5000)).rejects.toThrow("Invalid issued at");
+  });
+});
+
+describe.each<[PayconiqEnvironment, string]>([
+  ["PROD", "https://merchant.api.bancontact.net"],
+  ["EXT", "https://merchant.api.preprod.bancontact.net"],
+])("get payment [%s]", (environment, host) => {
+  const id = "abcdefghijklmnopqrstuvw=";
+  const originalFetch = globalThis.fetch;
+  let requests: { url: string; init?: RequestInit }[];
+  const respondWith = (status: number, json: unknown) => {
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      requests.push({ url, init });
+      return new Response(JSON.stringify(json), { status });
+    }) as typeof fetch;
+  };
+
+  beforeEach(() => {
+    requests = [];
+  });
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("return the payment for every product", async () => {
+    const payment = { paymentId: id, status: "SUCCEEDED", amount: 100 };
+    respondWith(200, payment);
+    for (const Product of [PayconiqInstore, PayconiqPredefined, PayconiqInvoice, PayconiqReceipt]) {
+      await expect(new Product(paymentId, apiKey, { environment }).getPayment(id)).resolves.toEqual(payment);
+    }
+    expect(requests).toHaveLength(4);
+    for (const { url, init } of requests) {
+      expect(url).toBe(`${host}/v3/payments/abcdefghijklmnopqrstuvw%3D`);
+      expect(init?.method ?? "GET").toBe("GET");
+      expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${apiKey}`);
+    }
+  });
+  test("throw on an error response", async () => {
+    respondWith(404, { code: "PAYMENT_NOT_FOUND", message: "not found", traceId: "trace", spanId: "span" });
+    await expect(new PayconiqInvoice(paymentId, apiKey, { environment }).getPayment(id)).rejects.toThrow(
+      "Error 404 getting payment: not found (trace)",
+    );
+  });
+  test("throw a readable error on a gateway or non-JSON response", async () => {
+    const product = new PayconiqInvoice(paymentId, apiKey, { environment });
+    respondWith(401, { status: 401, error: "Unauthorized", requestId: "request" });
+    await expect(product.getPayment(id)).rejects.toThrow("Error 401 getting payment: Unauthorized (request)");
+    globalThis.fetch = (async () => new Response("<html>", { status: 503 })) as typeof fetch;
+    await expect(product.getPayment(id)).rejects.toThrow("Error 503 getting payment: unknown error (no trace id)");
+  });
+  test("fail on an invalid paymentId without a request", async () => {
+    respondWith(200, {});
+    await expect(new PayconiqInvoice(paymentId, apiKey, { environment }).getPayment("tooShort")).rejects.toThrow(
+      "Invalid paymentId",
+    );
+    expect(requests).toHaveLength(0);
+  });
+});
+
+describe("create and cancel payment", () => {
+  const product = new PayconiqPredefined(paymentId, apiKey, { environment: "EXT" });
+  const cancelLink = "https://merchant.api.preprod.bancontact.net/v3/payments/abc";
+  const originalFetch = globalThis.fetch;
+  const respondWith = (status: number, body: string | null) => {
+    globalThis.fetch = (async () => new Response(body, { status })) as typeof fetch;
+  };
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("return on success", async () => {
+    respondWith(201, JSON.stringify({ paymentId: "abc" }));
+    await expect(product.makePayment("POS1", 100)).resolves.toEqual({ paymentId: "abc" });
+    respondWith(204, null);
+    await expect(product.cancelPayment(cancelLink)).resolves.toBe(true);
+  });
+  test.each([
+    [422, JSON.stringify({ code: "X", message: "not possible", traceId: "trace" }), "not possible (trace)"],
+    [401, JSON.stringify({ status: 401, error: "Unauthorized", requestId: "request" }), "Unauthorized (request)"],
+    [503, "<html>", "unknown error (no trace id)"],
+  ])("throw a readable error on a %i response", async (status, body, expected) => {
+    respondWith(status, body);
+    await expect(product.makePayment("POS1", 100)).rejects.toThrow(`Error ${status} creating payment: ${expected}`);
+    await expect(product.cancelPayment(cancelLink)).rejects.toThrow(`Error ${status} deleting payment: ${expected}`);
+  });
 });
