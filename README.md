@@ -1,6 +1,6 @@
 # Payconiq (now Bancontact Pro)
 
-## **Node.js implementation for interacting with the Bancontact Pro API, formerly the Payconiq V3 API**
+## **Unofficial Node.js client for the Bancontact Pro (formerly Payconiq) Payment API V3**
 
 > **Looking for Bancontact Pro, Bancontact Pay or Wero?** You are in the right place. Payconiq was rebranded to Bancontact in Belgium, this package just kept its original name. See [Payconiq or Bancontact?](#payconiq-or-bancontact)
 

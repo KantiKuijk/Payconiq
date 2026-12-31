@@ -29,6 +29,7 @@ export type PayconiqJWKS = PayconiqJWK[];
 export type PayconiqJWKSbyKid = {
   [key: string]: PayconiqJWK;
 };
+// These are not URLs to visit but the names of the signature headers, which Bancontact still uses after the rebranding
 const payconiqCritHeaders = [
   "https://payconiq.com/sub",
   "https://payconiq.com/iss",

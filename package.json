@@ -1,7 +1,7 @@
 {
   "name": "payconiq",
   "version": "0.5.0",
-  "description": "Node.js implementation for interacting with the Payconiq V3 API",
+  "description": "Unofficial Node.js client for the Bancontact Pro (formerly Payconiq) Payment API V3",
   "main": "index.js",
   "type": "module",
   "scripts": {
